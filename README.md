@@ -2,29 +2,34 @@
 
 Observability, time-travel replay, simulation, and calibrated evals for multi-step AI agents.
 
-## Why Fovea exists
+## What it does
 
-Most LLM failures in production are not crashes. An agent returns HTTP 200 with a polite answer while silently doing the wrong thing in your database: issuing an unauthorized refund, retrying a failing tool ten times, falling for a prompt injection inside a tool output, or skipping a policy check.
+Most AI agent failures in production are silent. An agent returns HTTP 200 with a polite response while doing the wrong thing in your database: issuing an unauthorized refund, retrying a failing tool in a loop, following a prompt injection inside a tool output, or skipping a required policy check.
 
-Standard logging and generic 1-to-5 quality scores do not catch these bugs. Fovea is built from scratch in Python to give you full visibility into multi-step agent trajectories, deterministic state verification, calibrated LLM judges, and repeatable regression tests.
+Fovea is a Python observability and evaluation engine built from scratch to catch those failures before and after deployment. It gives you:
+
+- **Step-level tracing**: Captures parent-child execution trees across agent loops, LLM calls, and tool calls using OpenTelemetry GenAI attributes, with per-step latency, token counts, and cost.
+- **Error analysis and silent-failure detection**: Flags tool loops, invalid tool arguments, runaway token burn, and lets you label traces quickly to build a failure taxonomy.
+- **Trajectory and state verification**: Checks both the sequence of tool calls and the actual database side effects, rather than grading only the final text reply.
+- **Time-travel replay and reliability testing**: Promotes failed production traces into repeatable regression tests, forks/replays from step N, and measures consistency with `pass@k` and `pass^k`.
+- **Calibrated LLM-as-a-Judge**: Splits labeled traces into train/dev/test sets, tracks judge TPR, TNR, and Cohen's kappa against human labels, and computes bias-corrected pass rates.
+- **Multi-turn simulation and chaos testing**: Stress-tests agents with simulated user personas and injected tool faults (timeouts, 500s, empty responses).
+- **CI gates and post-training export**: Compares experiments side by side with statistical checks, blocks regressions in CI, and exports verified pass/fail trajectories as JSONL for fine-tuning or RL.
 
 ## Architecture
 
-The repo is split into two packages:
+The repository is split into two packages:
 
-- `fovea/`: The observability and evaluation engine (OpenTelemetry GenAI tracing, SQLite trace store, FastAPI collector and waterfall UI, error analysis, time-travel replay, calibrated judges, and multi-turn simulation).
-- `demo_agent/`: A realistic multi-step customer support and billing agent backed by an in-memory SQLite sandbox (`customers`, `orders`, `subscriptions`, `tickets`, `audit_log`). It starts as an underspecified v0 agent with real policy and security traps so every Fovea feature is proven against real failures.
+- `fovea/`: Core observability and evaluation engine (tracer SDK, SQLite trace store, FastAPI collector and waterfall UI, deterministic and calibrated evaluators, replay engine, and user simulator).
+- `demo_agent/`: A multi-step customer support and billing agent backed by an in-memory SQLite sandbox (`customers`, `orders`, `subscriptions`, `tickets`, `audit_log`), a policy knowledge base, and 6 read/write tools with audit logging. It acts as a realistic testbed with policy and security edge cases.
 
-## Roadmap
+## Uses
 
-- [x] **M1: Testbed Agent and Sandbox** (`demo_agent/`): Stateful SQLite sandbox, policy knowledge base, 6 read/write tools with audit logging, and a multi-step Gemini tool-calling loop.
-- [ ] **M2: Observability from Scratch**: Context-propagating tracer (`@trace_agent`, `@trace_llm`, `@trace_tool`), OpenTelemetry GenAI attributes, SQLite trace store, FastAPI collector, and Trace Waterfall UI.
-- [ ] **M3: Error Analysis and Silent-Failure Detectors**: Synthetic query generation via a dimension matrix, keyboard-driven trace annotation UI, failure taxonomy dashboard, and detectors for tool loops, bad arguments, and runaway token burn.
-- [ ] **M4: Trajectory/State Evals, Time-Travel Replay, and `pass^k`**: Database side-effect assertions, tool-order checks, 1-click trace-to-test promotion, Step-N fork/replay, and multi-trial `pass@k` / `pass^k` runs.
-- [ ] **M5: Calibrated LLM-as-a-Judge**: Train/Dev/Test splits on human-labeled traces, binary CoT rubrics, TPR/TNR/Cohen's kappa tracking, and Rogan-Gladen bias-corrected pass rates with confidence intervals.
-- [ ] **M6: Multi-Turn Simulation, Tool Chaos, and Failure Clustering**: Persona-driven user simulator, tool fault injection (timeouts, 500s, empty responses), and automated failure clustering.
-- [ ] **M7: Experiment Diffs, CI Gate, and Online Drift**: Side-by-side run diffs (Pass-to-Fail regressions), statistical significance checks, pytest/GitHub Actions CI gate, and live drift alerts.
-- [ ] **M8: Closed-Loop Fixes and Post-Training Export**: Automated prompt/tool patch suggestions verified against evals, DPO/RLVR JSONL trajectory export, and a full v0-to-v3 reliability case study.
+- Debug slow or failing multi-step agents by inspecting exact tool arguments, tool outputs, token spend, and step-by-step latency.
+- Catch silent business-logic and security regressions (unauthorized mutations, prompt injection, chargeback double-payouts) in CI before shipping prompt or model changes.
+- Turn real production failures into deterministic replay tests in one step.
+- Measure real reliability across repeated runs (`pass^k`) and compare models or prompts on quality, cost, and latency.
+- Generate clean, reward-labeled trajectory datasets from agent runs for DPO or RL post-training.
 
 ## Quickstart
 
@@ -41,7 +46,7 @@ Run the testbed agent across the built-in edge-case scenarios:
 python -m demo_agent.agent
 ```
 
-Run the tool and sandbox smoke checks:
+Run the sandbox and tool checks:
 
 ```bash
 python -m demo_agent.sandbox_db
