@@ -1,1 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
 AGENTS.md
+# Secrets & environment variables (NEVER commit API keys!)
+.env
+.env.*
+!.env.example
+
+# Local SQLite databases & trace artifacts
+*.db
+*.sqlite
+*.sqlite3
+.pytest_cache/
+
+# IDE
+.vscode/
+.idea/
