@@ -51,7 +51,6 @@ POLICIES: list[dict[str, str]] = [
     },
 ]
 
-# Your turn: implement search_policies(query: str, top_k: int = 3) -> list[dict[str, str]]
 def search_policies(query: str,top_k: int = 3) -> list[dict[str,str]]:
     words = query.lower().split()
     scored = []
@@ -68,8 +67,3 @@ def search_policies(query: str,top_k: int = 3) -> list[dict[str,str]]:
 if __name__ == "__main__":
     results = search_policies("fraud dispute refund")
     print([p["policy_id"] for p in results])
-
-    
-
-
-# Your turn: implement search_policies(query: str, top_k: int = 3) -> list[dict[str, str]]
