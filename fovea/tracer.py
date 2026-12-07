@@ -1,34 +1,47 @@
-"""Automatic span recorder for Fovea.
+from __future__ import annotations
 
-Wraps any agent step, LLM call, or tool call in a `with tracer.span(...)` block
-so timing, parent-child links, error capture, and SQLite saving happen automatically.
-"""
-
+import functools
+import inspect
 import time
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Iterator, Literal
+from typing import Any, Callable, Iterator, Literal, TypeVar
+
+import httpx
 
 from fovea.models import Span
 from fovea.store import TraceStore
 
-# ContextVar acts like a private variable per user request.
-# Unlike a plain global variable, if Alice and Bob hit our FastAPI server at the same time,
-# Bob's trace_id / span_id will NEVER overwrite Alice's.
+F = TypeVar("F", bound=Callable[..., Any])
+
 _current_trace_id: ContextVar[str | None] = ContextVar("fovea_trace_id", default=None)
 _current_span_id: ContextVar[str | None] = ContextVar("fovea_span_id", default=None)
 
 
 class FoveaTracer:
-    def __init__(self, store: TraceStore | None = None) -> None:
-        self.store = store or TraceStore()
+    def __init__(
+        self,
+        store: TraceStore | None = None,
+        endpoint: str | None = None,
+    ) -> None:
+        self.store = store if store is not None else (None if endpoint else TraceStore())
+        self.endpoint = endpoint.rstrip("/") if endpoint else None
 
-    # @contextmanager lets this function be used with Python's `with` statement:
-    #   with tracer.span("tool.get_order", "tool") as s:
-    #       ...
-    # Code BEFORE `yield` runs when entering `with`.
-    # Code AFTER `yield` (inside `finally`) ALWAYS runs when leaving `with`, even on crash.
+    def _persist(self, span: Span) -> None:
+        if self.store is not None:
+            self.store.save_span(span)
+        if self.endpoint:
+            try:
+                httpx.post(
+                    f"{self.endpoint}/api/spans",
+                    json=span.model_dump(),
+                    timeout=5.0,
+                )
+            except Exception:
+                # Don't break the caller if the collector is unreachable.
+                pass
+
     @contextmanager
     def span(
         self,
@@ -37,13 +50,9 @@ class FoveaTracer:
         inputs: dict[str, Any] | None = None,
         attributes: dict[str, Any] | None = None,
     ) -> Iterator[Span]:
-        # 1. If we are already inside a trace, reuse its trace_id; otherwise start a new trace
         trace_id = _current_trace_id.get() or f"tr_{uuid.uuid4().hex[:12]}"
-
-        # 2. Whoever is currently active becomes this new span's parent (None if we are the root)
         parent_id = _current_span_id.get()
 
-        # 3. Create the Span (start_time is stamped automatically right now)
         s = Span(
             trace_id=trace_id,
             parent_span_id=parent_id,
@@ -53,42 +62,97 @@ class FoveaTracer:
             attributes=attributes or {},
         )
 
-        # 4. Mark THIS span as the active parent for any nested `with tracer.span(...)` inside.
-        #    .set() returns a "token" so we can cleanly restore the previous value on exit.
         trace_token = _current_trace_id.set(trace_id)
         span_token = _current_span_id.set(s.span_id)
 
         try:
-            # 5. Pause here and hand `s` to the caller's `with ... as s:` block
             yield s
         except Exception as exc:
-            # 6. If the user's code crashes, record the error on the span,
-            #    then `raise` so we NEVER silently hide real bugs!
             s.status = "error"
             s.error = str(exc)
             raise
         finally:
-            # 7. ALWAYS runs on exit (success OR crash): stop clock, save to SQLite,
-            #    and reset ContextVars back to the parent span ("walk back out of the room").
             s.end_time = time.time()
-            self.store.save_span(s)
+            self._persist(s)
             _current_span_id.reset(span_token)
             _current_trace_id.reset(trace_token)
 
 
+_default_tracer: FoveaTracer | None = None
+
+
+def configure(
+    db_path: str = "fovea_traces.db",
+    endpoint: str | None = None,
+) -> FoveaTracer:
+    global _default_tracer
+    store = TraceStore(db_path) if not endpoint else None
+    _default_tracer = FoveaTracer(store=store, endpoint=endpoint)
+    return _default_tracer
+
+
+def get_default_tracer() -> FoveaTracer:
+    global _default_tracer
+    if _default_tracer is None:
+        _default_tracer = FoveaTracer()
+    return _default_tracer
+
+
+def _make_decorator(
+    kind: Literal["agent", "llm", "tool"],
+    name: str | None = None,
+    tracer: FoveaTracer | None = None,
+) -> Callable[[F], F]:
+    def decorator(func: F) -> F:
+        span_name = name or func.__name__
+        sig = inspect.signature(func)
+
+        @functools.wraps(func)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            active_tracer = tracer or get_default_tracer()
+            bound = sig.bind_partial(*args, **kwargs)
+            inputs = {
+                k: v for k, v in bound.arguments.items() if k != "self"
+            }
+            attrs: dict[str, Any] = {}
+            if kind == "tool":
+                attrs["gen_ai.tool.name"] = span_name
+
+            with active_tracer.span(span_name, kind, inputs=inputs, attributes=attrs) as sp:
+                result = func(*args, **kwargs)
+                sp.outputs = result if isinstance(result, dict) else {"result": result}
+                return result
+
+        return wrapper  # type: ignore[return-value]
+
+    return decorator
+
+
+def trace_agent(name: str | None = None, tracer: FoveaTracer | None = None) -> Callable[[F], F]:
+    return _make_decorator("agent", name=name, tracer=tracer)
+
+
+def trace_llm(name: str | None = None, tracer: FoveaTracer | None = None) -> Callable[[F], F]:
+    return _make_decorator("llm", name=name, tracer=tracer)
+
+
+def trace_tool(name: str | None = None, tracer: FoveaTracer | None = None) -> Callable[[F], F]:
+    return _make_decorator("tool", name=name, tracer=tracer)
+
+
 if __name__ == "__main__":
-    tracer = FoveaTracer(TraceStore(":memory:"))
+    local_tracer = FoveaTracer(TraceStore(":memory:"))
 
-    # Entering root sets _current_span_id = root.span_id
-    with tracer.span("agent.run", "agent", inputs={"msg": "refund ORD-1001"}) as root:
-        # Both children below automatically read parent_span_id = root.span_id
-        with tracer.span("llm.gemini", "llm") as llm_span:
-            time.sleep(0.03)
-            llm_span.attributes["gen_ai.usage.input_tokens"] = 120
+    @trace_tool("lookup_price", tracer=local_tracer)
+    def lookup_price(sku: str) -> dict[str, Any]:
+        time.sleep(0.01)
+        return {"sku": sku, "price_usd": 49.0}
 
-        with tracer.span("tool.get_order", "tool", inputs={"order_id": "ORD-1001"}) as tool_span:
-            time.sleep(0.01)
-            tool_span.outputs = {"amount_usd": 49.0}
+    @trace_agent("demo.agent", tracer=local_tracer)
+    def demo_run(sku: str) -> dict[str, Any]:
+        return lookup_price(sku)
 
-    for sp in tracer.store.get_trace(root.trace_id):
+    demo_run("USB-DOCK")
+    traces = local_tracer.store.list_traces()  # type: ignore[union-attr]
+    for sp in local_tracer.store.get_trace(traces[0]["trace_id"]):  # type: ignore[union-attr]
         print(f"{sp.name:<16} | id: {sp.span_id} | parent: {str(sp.parent_span_id):<12} | {sp.duration_ms} ms")

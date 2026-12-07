@@ -1,61 +1,76 @@
 # Fovea
 
-Observability, time-travel replay, simulation, and calibrated evals for multi-step AI agents.
+Local observability, step-N replay, multi-turn simulation, and eval tooling for multi-step AI agents.
 
-## What it does
+## Why Fovea
 
-Most AI agent failures in production are silent. An agent returns HTTP 200 with a polite response while doing the wrong thing in your database: issuing an unauthorized refund, retrying a failing tool in a loop, following a prompt injection inside a tool output, or skipping a required policy check.
+Agent failures are usually silent: the API returns 200 and the reply looks fine, while the agent issued an unauthorized refund, looped on a failing tool, followed a prompt injection inside tool output, or skipped a policy check.
 
-Fovea is a Python observability and evaluation engine built from scratch to catch those failures before and after deployment. It gives you:
+Fovea is a lightweight Python toolkit (FastAPI + SQLite + Pydantic) to trace, inspect, replay, and evaluate multi-step agents locally:
 
-- **Step-level tracing**: Captures parent-child execution trees across agent loops, LLM calls, and tool calls using OpenTelemetry GenAI attributes, with per-step latency, token counts, and cost.
-- **Error analysis and silent-failure detection**: Flags tool loops, invalid tool arguments, runaway token burn, and lets you label traces quickly to build a failure taxonomy.
-- **Trajectory and state verification**: Checks both the sequence of tool calls and the actual database side effects, rather than grading only the final text reply.
-- **Time-travel replay and reliability testing**: Promotes failed production traces into repeatable regression tests, forks/replays from step N, and measures consistency with `pass@k` and `pass^k`.
-- **Calibrated LLM-as-a-Judge**: Splits labeled traces into train/dev/test sets, tracks judge TPR, TNR, and Cohen's kappa against human labels, and computes bias-corrected pass rates.
-- **Multi-turn simulation and chaos testing**: Stress-tests agents with simulated user personas and injected tool faults (timeouts, 500s, empty responses).
-- **CI gates and post-training export**: Compares experiments side by side with statistical checks, blocks regressions in CI, and exports verified pass/fail trajectories as JSONL for fine-tuning or RL.
+- **Tracing (`fovea/tracer.py`, `fovea/models.py`, `fovea/store.py`)**: `ContextVar`-based nested spans (`with tracer.span(...)` or `@trace_agent` / `@trace_llm` / `@trace_tool`) with OpenTelemetry `gen_ai.*` attributes, local SQLite storage, and optional HTTP shipping via `POST /api/spans`.
+- **Waterfall UI & detectors (`fovea/server.py`, `fovea/detector.py`)**: Web UI with latency bars, span JSON inspector, silent-failure detectors (`tool_error`, `tool_loop`, `high_token_burn`, `unverified_mutation`), keyboard review (`p` / `f` / `j` / `k`), failure tag counts, and trace-to-test promotion.
+- **Trajectory evals, replay & `pass^k` (`fovea/evals.py`, `fovea/replay.py`)**: Assertions over tool order, forbidden tools, and SQLite `audit_log` state; `ReplayToolProxy` to replay tool outputs for steps `1..N-1` and fork live at step `N`; multi-trial `pass@k` and `pass^k`.
+- **Calibrated LLM judge (`fovea/judge.py`)**: Stratified train/dev/test splits, binary CoT judging, TPR/TNR/Cohen's kappa alignment checks, Rogan-Gladen bias correction, and bootstrap 95% confidence intervals.
+- **Simulation, chaos & clustering (`fovea/simulator.py`, `fovea/clustering.py`)**: Multi-turn persona scripts, `ChaosToolWrapper` fault injection (timeouts, HTTP 500s, empty/malformed payloads), and TF-IDF cosine failure clustering.
+- **Experiment diffs, CI gate & drift (`fovea/experiments.py`, `fovea/drift.py`)**: Side-by-side pass/fail diffing, exact McNemar p-values, critical regression gating in GitHub Actions, and sliding-window drift checks.
+- **Auto-patching & dataset export (`fovea/self_heal.py`, `fovea/exporter.py`)**: Rule-based prompt patch proposals verified against the eval suite, plus SFT, DPO, and RLVR JSONL exporters.
 
-## Architecture
+## Layout
 
-The repository is split into two packages:
+- `fovea/` - core tracer, SQLite store, detectors, evals, replay, judge, simulator, drift, exporters, and FastAPI UI
+- `demo_agent/` - sample billing/support agent (`v0`..`v3`) backed by an in-memory SQLite sandbox, policy search, 6 tools, query generator, and benchmark runner
+- `tests/` - end-to-end `pytest` suite and regression gate checks
+- `docs/case_study_v0_to_v3.md` - walkthrough of taking `demo_agent` from `v0` to `v3`
 
-- `fovea/`: Core observability and evaluation engine (tracer SDK, SQLite trace store, FastAPI collector and waterfall UI, deterministic and calibrated evaluators, replay engine, and user simulator).
-- `demo_agent/`: A multi-step customer support and billing agent backed by an in-memory SQLite sandbox (`customers`, `orders`, `subscriptions`, `tickets`, `audit_log`), a policy knowledge base, and 6 read/write tools with audit logging. It acts as a realistic testbed with policy and security edge cases.
+## Usage
 
-## Uses
+```python
+from fovea import configure, trace_agent, trace_tool
 
-- Debug slow or failing multi-step agents by inspecting exact tool arguments, tool outputs, token spend, and step-by-step latency.
-- Catch silent business-logic and security regressions (unauthorized mutations, prompt injection, chargeback double-payouts) in CI before shipping prompt or model changes.
-- Turn real production failures into deterministic replay tests in one step.
-- Measure real reliability across repeated runs (`pass^k`) and compare models or prompts on quality, cost, and latency.
-- Generate clean, reward-labeled trajectory datasets from agent runs for DPO or RL post-training.
+configure(db_path="fovea_traces.db")  # or endpoint="http://127.0.0.1:8000"
+
+@trace_tool("lookup_order")
+def lookup_order(order_id: str) -> dict:
+    return {"order_id": order_id, "amount_usd": 49.0}
+
+@trace_agent("support_bot")
+def handle_request(order_id: str) -> dict:
+    return lookup_order(order_id)
+```
 
 ## Quickstart
 
-Create a `.env` file in the project root:
-
-```env
-GEMINI_API_KEY=your_google_ai_studio_key
-GEMINI_MODEL=gemini-3.5-flash-lite
+```bash
+pip install -e ".[dev]"
+pytest
 ```
 
-Run the testbed agent across the built-in edge-case scenarios:
+Run the `v0 -> v3` benchmark (writes traces, experiment records, and JSONL exports):
+
+```bash
+python -m demo_agent.benchmark
+```
+
+Start the local web UI at `http://127.0.0.1:8000`:
+
+```bash
+python -m uvicorn fovea.server:app --reload
+```
+
+To run `demo_agent` against live Gemini instead of offline mode, add a `.env` file:
+
+```env
+GEMINI_API_KEY=your_api_key
+GEMINI_MODEL=gemini-3.5-flash-lite
+```
 
 ```bash
 python -m demo_agent.agent
 ```
 
-Run the sandbox and tool checks:
-
-```bash
-python -m demo_agent.sandbox_db
-python -m demo_agent.policies
-python -m demo_agent.tools
-```
-
-## Tech Stack
+## Stack
 
 - Python 3.11+
 - FastAPI, Pydantic, httpx, SQLite, pytest
-- OpenTelemetry GenAI semantic conventions
+- OpenTelemetry GenAI attribute conventions

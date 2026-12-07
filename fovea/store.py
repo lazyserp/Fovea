@@ -1,8 +1,9 @@
-"""SQLite database for saving and reading Fovea traces and spans."""
+from __future__ import annotations
 
 import json
 import sqlite3
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 from fovea.models import Span
@@ -11,9 +12,7 @@ from fovea.models import Span
 class TraceStore:
     def __init__(self, db_path: str = "fovea_traces.db") -> None:
         self.db_path = db_path
-        # check_same_thread=False lets FastAPI handle requests across multiple threads safely
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
-        # row_factory = sqlite3.Row lets us access columns by name like row["span_id"]
         self.conn.row_factory = sqlite3.Row
         self._init_schema()
 
@@ -35,17 +34,43 @@ class TraceStore:
                 attributes_json TEXT NOT NULL
             );
 
-            -- Indexes let SQLite find a trace's spans fast without scanning every row
             CREATE INDEX IF NOT EXISTS idx_spans_trace_id ON spans(trace_id);
             CREATE INDEX IF NOT EXISTS idx_spans_start_time ON spans(start_time);
+
+            CREATE TABLE IF NOT EXISTS annotations (
+                trace_id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                failure_tag TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS golden_cases (
+                case_id TEXT PRIMARY KEY,
+                source_trace_id TEXT,
+                user_message TEXT NOT NULL,
+                expected_tools_json TEXT NOT NULL,
+                forbidden_tools_json TEXT NOT NULL,
+                recorded_tools_json TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS experiments (
+                exp_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                agent_version TEXT NOT NULL,
+                pass_rate REAL NOT NULL,
+                avg_latency_ms REAL NOT NULL,
+                avg_tokens REAL NOT NULL,
+                results_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
             """
         )
         self.conn.commit()
 
     def save_span(self, span: Span) -> None:
-        # INSERT OR REPLACE updates the row if the same span_id is saved again.
-        # SQLite cannot store Python dicts directly, so we turn them into JSON strings.
-        # default=str converts any unusual Python object to text instead of crashing json.dumps.
         self.conn.execute(
             """
             INSERT OR REPLACE INTO spans (
@@ -72,34 +97,30 @@ class TraceStore:
         self.conn.commit()
 
     def get_trace(self, trace_id: str) -> list[Span]:
-        # Note the trailing comma in (trace_id,) so Python treats it as a 1-item tuple
         rows = self.conn.execute(
             "SELECT * FROM spans WHERE trace_id = ? ORDER BY start_time ASC",
             (trace_id,),
         ).fetchall()
 
-        spans: list[Span] = []
-        for row in rows:
-            spans.append(
-                Span(
-                    span_id=row["span_id"],
-                    trace_id=row["trace_id"],
-                    parent_span_id=row["parent_span_id"],
-                    name=row["name"],
-                    kind=row["kind"],
-                    start_time=row["start_time"],
-                    end_time=row["end_time"],
-                    status=row["status"],
-                    error=row["error"],
-                    inputs=json.loads(row["inputs_json"]),
-                    outputs=json.loads(row["outputs_json"]),
-                    attributes=json.loads(row["attributes_json"]),
-                )
+        return [
+            Span(
+                span_id=row["span_id"],
+                trace_id=row["trace_id"],
+                parent_span_id=row["parent_span_id"],
+                name=row["name"],
+                kind=row["kind"],
+                start_time=row["start_time"],
+                end_time=row["end_time"],
+                status=row["status"],
+                error=row["error"],
+                inputs=json.loads(row["inputs_json"]),
+                outputs=json.loads(row["outputs_json"]),
+                attributes=json.loads(row["attributes_json"]),
             )
-        return spans
+            for row in rows
+        ]
 
-    def list_traces(self, limit: int = 20) -> list[dict[str, Any]]:
-        # GROUP BY trace_id collapses all spans of one run into 1 summary row for the sidebar
+    def list_traces(self, limit: int = 50) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             """
             SELECT
@@ -134,6 +155,156 @@ class TraceStore:
             )
         return traces
 
+    def save_annotation(
+        self, trace_id: str, label: str, failure_tag: str = "", note: str = ""
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            "INSERT OR REPLACE INTO annotations VALUES (?, ?, ?, ?, ?)",
+            (trace_id, label, failure_tag, note, now),
+        )
+        self.conn.commit()
+
+    def get_annotation(self, trace_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM annotations WHERE trace_id = ?",
+            (trace_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_annotations(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM annotations ORDER BY created_at DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_failure_summary(self) -> dict[str, Any]:
+        label_rows = self.conn.execute(
+            "SELECT label, COUNT(*) AS count FROM annotations GROUP BY label"
+        ).fetchall()
+        counts = {row["label"]: row["count"] for row in label_rows}
+        passed = counts.get("pass", 0)
+        failed = counts.get("fail", 0)
+
+        tag_rows = self.conn.execute(
+            """
+            SELECT failure_tag, COUNT(*) AS count
+            FROM annotations
+            WHERE label = 'fail'
+            GROUP BY failure_tag
+            ORDER BY count DESC
+            """
+        ).fetchall()
+
+        return {
+            "total_labeled": passed + failed,
+            "passed": passed,
+            "failed": failed,
+            "by_tag": [
+                {"tag": row["failure_tag"] or "untagged", "count": row["count"]}
+                for row in tag_rows
+            ],
+        }
+
+    def save_golden_case(
+        self,
+        case_id: str,
+        user_message: str,
+        source_trace_id: str | None = None,
+        expected_tools: list[str] | None = None,
+        forbidden_tools: list[str] | None = None,
+        recorded_tools: list[dict[str, Any]] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO golden_cases VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                case_id,
+                source_trace_id,
+                user_message,
+                json.dumps(expected_tools or []),
+                json.dumps(forbidden_tools or []),
+                json.dumps(recorded_tools or [], default=str),
+                json.dumps(metadata or {}, default=str),
+                now,
+            ),
+        )
+        self.conn.commit()
+
+    def list_golden_cases(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM golden_cases ORDER BY created_at DESC"
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            out.append(
+                {
+                    "case_id": r["case_id"],
+                    "source_trace_id": r["source_trace_id"],
+                    "user_message": r["user_message"],
+                    "expected_tools": json.loads(r["expected_tools_json"]),
+                    "forbidden_tools": json.loads(r["forbidden_tools_json"]),
+                    "recorded_tools": json.loads(r["recorded_tools_json"]),
+                    "metadata": json.loads(r["metadata_json"]),
+                    "created_at": r["created_at"],
+                }
+            )
+        return out
+
+    def save_experiment(
+        self,
+        exp_id: str,
+        name: str,
+        agent_version: str,
+        pass_rate: float,
+        avg_latency_ms: float,
+        avg_tokens: float,
+        results: list[dict[str, Any]],
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            "INSERT OR REPLACE INTO experiments VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                exp_id,
+                name,
+                agent_version,
+                pass_rate,
+                avg_latency_ms,
+                avg_tokens,
+                json.dumps(results, default=str),
+                now,
+            ),
+        )
+        self.conn.commit()
+
+    def get_experiment(self, exp_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM experiments WHERE exp_id = ?", (exp_id,)
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "exp_id": row["exp_id"],
+            "name": row["name"],
+            "agent_version": row["agent_version"],
+            "pass_rate": row["pass_rate"],
+            "avg_latency_ms": row["avg_latency_ms"],
+            "avg_tokens": row["avg_tokens"],
+            "results": json.loads(row["results_json"]),
+            "created_at": row["created_at"],
+        }
+
+    def list_experiments(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT exp_id, name, agent_version, pass_rate, avg_latency_ms, avg_tokens, created_at "
+            "FROM experiments ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     def close(self) -> None:
         self.conn.close()
 
@@ -141,12 +312,8 @@ class TraceStore:
 if __name__ == "__main__":
     store = TraceStore(":memory:")
     root = Span(trace_id="tr_demo", name="agent.run", kind="agent")
-    child = Span(trace_id="tr_demo", parent_span_id=root.span_id, name="tool.get_order", kind="tool")
-    child.end_time = time.time()
     root.end_time = time.time()
-
     store.save_span(root)
-    store.save_span(child)
-    print("Traces:", store.list_traces())
-    print("Spans:", [(s.name, s.parent_span_id, s.duration_ms) for s in store.get_trace("tr_demo")])
+    store.save_annotation("tr_demo", "fail", "policy_violation", "refunded > $100")
+    print("Summary:", store.get_failure_summary())
     store.close()

@@ -17,6 +17,7 @@ AGENTS.md
 *.db
 *.sqlite
 *.sqlite3
+data/exports/
 .pytest_cache/
 
 # IDE
